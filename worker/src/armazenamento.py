@@ -1,40 +1,50 @@
-"""Leitura das imagens originais e gravação das imagens anotadas no bucket de revisão do MinIO."""
+"""
+Função:
+    Implementa o acesso ao bucket do MinIO para baixar arquivos, enviar arquivos 
+    gerados e montar URLs públicas.
 
-import os
-from functools import lru_cache
+Uso:
+    Instancie ArmazenamentoMinio passando uma ConfiguracaoArmazenamento.
+
+Avisos:
+    - Implementa os contratos LeitorDeBytes, EscritorDeBytes e ResolvedorDeUrlPublica,
+      permitindo substituir o MinIO por outro armazenamento (como disco local ou mock
+      em testes) sem alterar o restante do sistema.
+"""
 
 import boto3
-import cv2
-import numpy as np
 
-ENDERECO = os.getenv("MINIO_ENDPOINT", "http://minio:9000")
-USUARIO = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
-SENHA = os.getenv("MINIO_SECRET_KEY", "minioadmin")
-BUCKET = os.getenv("MINIO_BUCKET_REVIEW", "review")
-ENDERECO_PUBLICO = os.getenv("MINIO_PUBLIC_URL", "http://localhost:9000")
+from configuracao import ConfiguracaoArmazenamento
+from contratos import EscritorDeBytes, LeitorDeBytes, ResolvedorDeUrlPublica
 
 
-@lru_cache(maxsize=1)
-def _cliente():
-    return boto3.client("s3", endpoint_url=ENDERECO, aws_access_key_id=USUARIO,
-                        aws_secret_access_key=SENHA, region_name="us-east-1")
+class ArmazenamentoMinio(LeitorDeBytes, EscritorDeBytes, ResolvedorDeUrlPublica):
+    def __init__(self, configuracao: ConfiguracaoArmazenamento) -> None:
+        self._configuracao = configuracao
+        self._cliente_s3 = boto3.client(
+            "s3",
+            endpoint_url=configuracao.endereco,
+            aws_access_key_id=configuracao.usuario,
+            aws_secret_access_key=configuracao.senha,
+            region_name=configuracao.regiao,
+        )
 
+    def obter_url_publica(self, caminho: str) -> str:
+        endereco_base = self._configuracao.endereco_publico
+        nome_bucket = self._configuracao.nome_bucket
+        return f"{endereco_base}/{nome_bucket}/{caminho}"
 
-def url_publica(caminho: str) -> str:
-    return f"{ENDERECO_PUBLICO}/{BUCKET}/{caminho}"
+    def baixar_bytes(self, caminho: str) -> bytes:
+        resposta = self._cliente_s3.get_object(
+            Bucket=self._configuracao.nome_bucket,
+            Key=caminho,
+        )
+        return resposta["Body"].read()
 
-
-def baixar_imagem(caminho: str) -> np.ndarray:
-    dados = _cliente().get_object(Bucket=BUCKET, Key=caminho)["Body"].read()
-    imagem = cv2.imdecode(np.frombuffer(dados, np.uint8), cv2.IMREAD_COLOR)
-    if imagem is None:
-        raise ValueError(f"Não foi possível decodificar a imagem: {caminho}")
-    return imagem
-
-
-def enviar_imagem_anotada(imagem: np.ndarray, lote: str, sha256: str, etapa: str) -> str:
-    # O caminho "{lote}/{sha256}/processed_{etapa}.png" é o mesmo que a API move para o bucket permanente.
-    caminho = f"{lote}/{sha256}/processed_{etapa}.png"
-    _, png = cv2.imencode(".png", imagem)
-    _cliente().put_object(Bucket=BUCKET, Key=caminho, Body=png.tobytes(), ContentType="image/png")
-    return caminho
+    def enviar_bytes(self, caminho: str, conteudo: bytes, tipo_conteudo: str) -> None:
+        self._cliente_s3.put_object(
+            Bucket=self._configuracao.nome_bucket,
+            Key=caminho,
+            Body=conteudo,
+            ContentType=tipo_conteudo,
+        )

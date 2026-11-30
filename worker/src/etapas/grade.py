@@ -1,169 +1,265 @@
-"""Etapa 1: encontra as divisórias da caixa, monta a grade e aponta trechos de divisória ausentes."""
+"""
+Função:
+    Etapa 1 da inspeção: localiza a caixa plástica na imagem, detecta as divisórias
+    horizontais e verticais para montar a grade, identifica trechos de divisória ausentes
+    e agrupa as células conectadas em compartimentos.
 
-from dataclasses import dataclass, field
+Uso:
+    Instancie EtapaDetectarGrade (opcionalmente passando ConfiguracaoGrade) e chame
+    executar(contexto) para preencher contexto.grade.
+
+Avisos:
+    - Esta classe realiza apenas a detecção matemática da grade. O desenho visual das linhas fica separado na camada de visualização.
+    - Uma divisória é reconhecida como uma faixa mais clara do que os dois lados vizinhos
+      a uma distância lateral configurada, ignorando regiões saturadas de pinos amarelos.
+    - Em caixas íntegras, a cobertura de cada trecho fica acima de 0.4; trechos ausentes
+      ficam próximos de 0 (abaixo de cobertura_minima = 0.3).
+"""
 
 import cv2
-import numpy as np
+import numpy
 
-# Divisória é uma faixa mais clara que os dois lados a DISTANCIA_LATERAL px; amarelo saturado não conta.
-DISTANCIA_LATERAL = 24
-CONTRASTE_MINIMO = 30
-SATURACAO_DE_PINO = 120
-KERNEL_DE_LINHA = 41
-PICO_MINIMO = 0.2
-MARGEM_PAREDE_X = 0.04
-MARGEM_PAREDE_Y = 0.06
-FAIXA_DO_TRECHO = 18
-# Em caixas íntegras o pior trecho fica acima de 0,4; trechos ausentes medem perto de 0.
-COBERTURA_MINIMA = 0.3
-
-COR_VERTICAL = (255, 0, 255)
-COR_HORIZONTAL = (0, 255, 0)
-COR_AUSENTE = (0, 0, 255)
+from configuracao import ConfiguracaoGrade
+from contratos import EtapaDeInspecao
+from modelos import ContextoInspecao, Grade, TrechoAusente
 
 
-@dataclass
-class TrechoAusente:
-    orientacao: str  # "vertical" separa colunas; "horizontal" separa linhas
-    linha: int
-    coluna: int
-    inicio: tuple[int, int]
-    fim: tuple[int, int]
-    cobertura: float
-
-
-@dataclass
-class Grade:
-    posicoes_x: list[int] = field(default_factory=list)
-    posicoes_y: list[int] = field(default_factory=list)
-    trechos_ausentes: list[TrechoAusente] = field(default_factory=list)
-    compartimentos: list[list[tuple[int, int]]] = field(default_factory=list)
+class EtapaDetectarGrade(EtapaDeInspecao):
+    def __init__(self, configuracao: ConfiguracaoGrade | None = None) -> None:
+        self._configuracao = configuracao or ConfiguracaoGrade()
 
     @property
-    def linhas(self) -> int:
-        return max(len(self.posicoes_y) - 1, 0)
+    def nome(self) -> str:
+        return "grade"
 
-    @property
-    def colunas(self) -> int:
-        return max(len(self.posicoes_x) - 1, 0)
+    def executar(self, contexto: ContextoInspecao) -> None:
+        contexto.grade = self.detectar(contexto.imagem)
 
-    def celula_do_ponto(self, ponto: np.ndarray) -> tuple[int, int] | None:
-        coluna = int(np.searchsorted(self.posicoes_x, ponto[0])) - 1
-        linha = int(np.searchsorted(self.posicoes_y, ponto[1])) - 1
-        if 0 <= linha < self.linhas and 0 <= coluna < self.colunas:
-            return linha, coluna
-        return None
+    def detectar(self, imagem: numpy.ndarray) -> Grade:
+        imagem_hsv = cv2.cvtColor(imagem, cv2.COLOR_BGR2HSV)
+        limites = self._limites_da_caixa(imagem_hsv)
+        if limites is None:
+            return Grade()
 
+        x_inicial, y_inicial, x_final, y_final = limites
+        largura_caixa = x_final - x_inicial
+        altura_caixa = y_final - y_inicial
 
-def _limites_da_caixa(hsv: np.ndarray) -> tuple[int, int, int, int] | None:
-    plastico = ((hsv[..., 1] < 70) & (hsv[..., 2] > 110)).astype(np.uint8)
-    plastico = cv2.morphologyEx(plastico, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
-    ys, xs = np.nonzero(plastico)
-    if len(xs) < 1000:
-        return None
-    x0, x1 = np.percentile(xs, [0.5, 99.5]).astype(int)
-    y0, y1 = np.percentile(ys, [0.5, 99.5]).astype(int)
-    return int(x0), int(y0), int(x1), int(y1)
+        mascara_verticais, mascara_horizontais = self._mascaras_de_divisoria(imagem, imagem_hsv)
+        perfil_horizontal = (mascara_verticais[y_inicial:y_final, :] > 0).sum(axis=0) / altura_caixa
+        perfil_vertical = (mascara_horizontais[:, x_inicial:x_final] > 0).sum(axis=1) / largura_caixa
 
+        divisorias_internas_x = self._filtrar_divisorias_internas(
+            perfil=perfil_horizontal,
+            distancia_minima=largura_caixa // 9,
+            limite_inferior=x_inicial + largura_caixa * self._configuracao.margem_parede_horizontal,
+            limite_superior=x_final - largura_caixa * self._configuracao.margem_parede_horizontal,
+        )
+        divisorias_internas_y = self._filtrar_divisorias_internas(
+            perfil=perfil_vertical,
+            distancia_minima=altura_caixa // 6,
+            limite_inferior=y_inicial + altura_caixa * self._configuracao.margem_parede_vertical,
+            limite_superior=y_final - altura_caixa * self._configuracao.margem_parede_vertical,
+        )
 
-def _mascaras_de_divisoria(imagem: np.ndarray, hsv: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    cinza = cv2.GaussianBlur(cv2.cvtColor(imagem, cv2.COLOR_BGR2GRAY), (5, 5), 0).astype(np.int16)
-    e_pino = hsv[..., 1] > SATURACAO_DE_PINO
-    lados_x = np.maximum(np.roll(cinza, DISTANCIA_LATERAL, 1), np.roll(cinza, -DISTANCIA_LATERAL, 1))
-    lados_y = np.maximum(np.roll(cinza, DISTANCIA_LATERAL, 0), np.roll(cinza, -DISTANCIA_LATERAL, 0))
-    verticais = (((cinza - lados_x) > CONTRASTE_MINIMO) & ~e_pino).astype(np.uint8) * 255
-    horizontais = (((cinza - lados_y) > CONTRASTE_MINIMO) & ~e_pino).astype(np.uint8) * 255
-    verticais = cv2.morphologyEx(verticais, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, KERNEL_DE_LINHA)))
-    horizontais = cv2.morphologyEx(horizontais, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (KERNEL_DE_LINHA, 1)))
-    return verticais, horizontais
+        grade = Grade(
+            posicoes_x=[x_inicial, *divisorias_internas_x, x_final],
+            posicoes_y=[y_inicial, *divisorias_internas_y, y_final],
+        )
+        self._procurar_trechos_ausentes(grade, mascara_verticais, mascara_horizontais)
+        self._unir_compartimentos(grade)
+        return grade
 
+    def _limites_da_caixa(self, imagem_hsv: numpy.ndarray) -> tuple[int, int, int, int] | None:
+        canal_saturacao = imagem_hsv[..., 1]
+        canal_brilho = imagem_hsv[..., 2]
+        mascara_plastico = (
+            (canal_saturacao < self._configuracao.saturacao_maxima_plastico)
+            & (canal_brilho > self._configuracao.brilho_minimo_plastico)
+        ).astype(numpy.uint8)
+        kernel_abertura = numpy.ones((9, 9), numpy.uint8)
+        mascara_plastico = cv2.morphologyEx(mascara_plastico, cv2.MORPH_OPEN, kernel_abertura)
 
-def _picos(perfil: np.ndarray, valor_minimo: float, distancia_minima: int) -> list[int]:
-    suave = cv2.GaussianBlur(perfil.reshape(1, -1).astype(np.float32), (0, 0), 3).ravel()
-    encontrados: list[int] = []
-    for i in np.argsort(suave)[::-1]:
-        if suave[i] < valor_minimo:
-            break
-        if all(abs(int(i) - j) >= distancia_minima for j in encontrados):
-            encontrados.append(int(i))
-    return sorted(encontrados)
+        coordenadas_y, coordenadas_x = numpy.nonzero(mascara_plastico)
+        if len(coordenadas_x) < self._configuracao.pixels_minimos_caixa:
+            return None
 
+        percentis_x = numpy.percentile(coordenadas_x, [0.5, 99.5]).astype(int)
+        percentis_y = numpy.percentile(coordenadas_y, [0.5, 99.5]).astype(int)
+        return int(percentis_x[0]), int(percentis_y[0]), int(percentis_x[1]), int(percentis_y[1])
 
-def _cobertura(mascara: np.ndarray, regiao: tuple[slice, slice], eixo: int) -> float:
-    recorte = mascara[regiao]
-    if recorte.size == 0:
-        return 1.0
-    return float((recorte.max(axis=eixo) > 0).mean())
+    def _mascaras_de_divisoria(
+        self,
+        imagem: numpy.ndarray,
+        imagem_hsv: numpy.ndarray,
+    ) -> tuple[numpy.ndarray, numpy.ndarray]:
+        imagem_cinza = cv2.cvtColor(imagem, cv2.COLOR_BGR2GRAY)
+        cinza_suavizada = cv2.GaussianBlur(imagem_cinza, (5, 5), 0).astype(numpy.int16)
+        mascara_pino = imagem_hsv[..., 1] > self._configuracao.saturacao_de_pino
 
+        distancia = self._configuracao.distancia_lateral
+        vizinhos_horizontais = numpy.maximum(
+            numpy.roll(cinza_suavizada, distancia, 1),
+            numpy.roll(cinza_suavizada, -distancia, 1),
+        )
+        vizinhos_verticais = numpy.maximum(
+            numpy.roll(cinza_suavizada, distancia, 0),
+            numpy.roll(cinza_suavizada, -distancia, 0),
+        )
 
-def _procurar_trechos_ausentes(grade: Grade, verticais: np.ndarray, horizontais: np.ndarray) -> None:
-    xs, ys = grade.posicoes_x, grade.posicoes_y
-    for coluna, x in enumerate(xs[1:-1]):
-        for linha, (ya, yb) in enumerate(zip(ys, ys[1:])):
-            margem = (yb - ya) // 5
-            regiao = (slice(ya + margem, yb - margem), slice(max(x - FAIXA_DO_TRECHO, 0), x + FAIXA_DO_TRECHO))
-            cobertura = _cobertura(verticais, regiao, eixo=1)
-            if cobertura < COBERTURA_MINIMA:
-                grade.trechos_ausentes.append(TrechoAusente("vertical", linha, coluna, (x, ya), (x, yb), round(cobertura, 2)))
-    for linha, y in enumerate(ys[1:-1]):
-        for coluna, (xa, xb) in enumerate(zip(xs, xs[1:])):
-            margem = (xb - xa) // 5
-            regiao = (slice(max(y - FAIXA_DO_TRECHO, 0), y + FAIXA_DO_TRECHO), slice(xa + margem, xb - margem))
-            cobertura = _cobertura(horizontais, regiao, eixo=0)
-            if cobertura < COBERTURA_MINIMA:
-                grade.trechos_ausentes.append(TrechoAusente("horizontal", linha, coluna, (xa, y), (xb, y), round(cobertura, 2)))
+        contraste = self._configuracao.contraste_minimo
+        verticais = (((cinza_suavizada - vizinhos_horizontais) > contraste) & ~mascara_pino).astype(numpy.uint8) * 255
+        horizontais = (((cinza_suavizada - vizinhos_verticais) > contraste) & ~mascara_pino).astype(numpy.uint8) * 255
 
+        tamanho_linha = self._configuracao.tamanho_kernel_linha
+        kernel_vertical = cv2.getStructuringElement(cv2.MORPH_RECT, (1, tamanho_linha))
+        kernel_horizontal = cv2.getStructuringElement(cv2.MORPH_RECT, (tamanho_linha, 1))
+        verticais = cv2.morphologyEx(verticais, cv2.MORPH_OPEN, kernel_vertical)
+        horizontais = cv2.morphologyEx(horizontais, cv2.MORPH_OPEN, kernel_horizontal)
+        return verticais, horizontais
 
-def _unir_compartimentos(grade: Grade) -> None:
-    # Cada trecho ausente une as duas células vizinhas num único compartimento.
-    raiz = {(l, c): (l, c) for l in range(grade.linhas) for c in range(grade.colunas)}
+    def _filtrar_divisorias_internas(
+        self,
+        perfil: numpy.ndarray,
+        distancia_minima: int,
+        limite_inferior: float,
+        limite_superior: float,
+    ) -> list[int]:
+        todos_picos = self._encontrar_picos(
+            perfil=perfil,
+            valor_minimo=self._configuracao.pico_minimo,
+            distancia_minima=distancia_minima,
+        )
+        picos_internos = []
+        for posicao in todos_picos:
+            if limite_inferior < posicao < limite_superior:
+                picos_internos.append(posicao)
+        return picos_internos
 
-    def encontrar(celula):
-        while raiz[celula] != celula:
-            raiz[celula] = raiz[raiz[celula]]
-            celula = raiz[celula]
-        return celula
+    def _encontrar_picos(
+        self,
+        perfil: numpy.ndarray,
+        valor_minimo: float,
+        distancia_minima: int,
+    ) -> list[int]:
+        perfil_float = perfil.reshape(1, -1).astype(numpy.float32)
+        perfil_suavizado = cv2.GaussianBlur(perfil_float, (0, 0), 3).ravel()
+        indices_ordenados = numpy.argsort(perfil_suavizado)[::-1]
 
-    for trecho in grade.trechos_ausentes:
-        l, c = trecho.linha, trecho.coluna
-        vizinha = (l, c + 1) if trecho.orientacao == "vertical" else (l + 1, c)
-        raiz[encontrar((l, c))] = encontrar(vizinha)
+        picos_encontrados: list[int] = []
+        for indice in indices_ordenados:
+            if perfil_suavizado[indice] < valor_minimo:
+                break
+            posicao_candidata = int(indice)
+            if self._respeita_distancia_minima(posicao_candidata, picos_encontrados, distancia_minima):
+                picos_encontrados.append(posicao_candidata)
 
-    grupos: dict = {}
-    for celula in raiz:
-        grupos.setdefault(encontrar(celula), []).append(celula)
-    grade.compartimentos = sorted(grupos.values())
+        return sorted(picos_encontrados)
 
+    def _respeita_distancia_minima(
+        self,
+        posicao_candidata: int,
+        picos_existentes: list[int],
+        distancia_minima: int,
+    ) -> bool:
+        for posicao_existente in picos_existentes:
+            if abs(posicao_candidata - posicao_existente) < distancia_minima:
+                return False
+        return True
 
-def detectar_grade(imagem: np.ndarray) -> Grade:
-    hsv = cv2.cvtColor(imagem, cv2.COLOR_BGR2HSV)
-    limites = _limites_da_caixa(hsv)
-    if limites is None:
-        return Grade()
-    x0, y0, x1, y1 = limites
-    largura, altura = x1 - x0, y1 - y0
+    def _calcular_cobertura(
+        self,
+        mascara: numpy.ndarray,
+        fatia_vertical: slice,
+        fatia_horizontal: slice,
+        eixo: int,
+    ) -> float:
+        recorte = mascara[fatia_vertical, fatia_horizontal]
+        if recorte.size == 0:
+            return 1.0
+        linhas_com_sinal = recorte.max(axis=eixo) > 0
+        return float(linhas_com_sinal.mean())
 
-    verticais, horizontais = _mascaras_de_divisoria(imagem, hsv)
-    perfil_x = (verticais[y0:y1, :] > 0).sum(axis=0) / altura
-    perfil_y = (horizontais[:, x0:x1] > 0).sum(axis=1) / largura
-    internas_x = [x for x in _picos(perfil_x, PICO_MINIMO, largura // 9)
-                  if x0 + largura * MARGEM_PAREDE_X < x < x1 - largura * MARGEM_PAREDE_X]
-    internas_y = [y for y in _picos(perfil_y, PICO_MINIMO, altura // 6)
-                  if y0 + altura * MARGEM_PAREDE_Y < y < y1 - altura * MARGEM_PAREDE_Y]
+    def _procurar_trechos_ausentes(
+        self,
+        grade: Grade,
+        mascara_verticais: numpy.ndarray,
+        mascara_horizontais: numpy.ndarray,
+    ) -> None:
+        posicoes_x = grade.posicoes_x
+        posicoes_y = grade.posicoes_y
+        faixa = self._configuracao.faixa_do_trecho
+        cobertura_minima = self._configuracao.cobertura_minima
 
-    grade = Grade(posicoes_x=[x0, *internas_x, x1], posicoes_y=[y0, *internas_y, y1])
-    _procurar_trechos_ausentes(grade, verticais, horizontais)
-    _unir_compartimentos(grade)
-    return grade
+        for coluna, coordenada_x in enumerate(posicoes_x[1:-1]):
+            for linha, (y_inicio, y_fim) in enumerate(zip(posicoes_y, posicoes_y[1:])):
+                margem = (y_fim - y_inicio) // 5
+                fatia_vertical = slice(y_inicio + margem, y_fim - margem)
+                fatia_horizontal = slice(max(coordenada_x - faixa, 0), coordenada_x + faixa)
+                cobertura = self._calcular_cobertura(mascara_verticais, fatia_vertical, fatia_horizontal, eixo=1)
+                if cobertura < cobertura_minima:
+                    grade.trechos_ausentes.append(
+                        TrechoAusente(
+                            orientacao="vertical",
+                            linha=linha,
+                            coluna=coluna,
+                            ponto_inicio=(coordenada_x, y_inicio),
+                            ponto_fim=(coordenada_x, y_fim),
+                            cobertura=round(cobertura, 2),
+                        )
+                    )
 
+        for linha, coordenada_y in enumerate(posicoes_y[1:-1]):
+            for coluna, (x_inicio, x_fim) in enumerate(zip(posicoes_x, posicoes_x[1:])):
+                margem = (x_fim - x_inicio) // 5
+                fatia_vertical = slice(max(coordenada_y - faixa, 0), coordenada_y + faixa)
+                fatia_horizontal = slice(x_inicio + margem, x_fim - margem)
+                cobertura = self._calcular_cobertura(mascara_horizontais, fatia_vertical, fatia_horizontal, eixo=0)
+                if cobertura < cobertura_minima:
+                    grade.trechos_ausentes.append(
+                        TrechoAusente(
+                            orientacao="horizontal",
+                            linha=linha,
+                            coluna=coluna,
+                            ponto_inicio=(x_inicio, coordenada_y),
+                            ponto_fim=(x_fim, coordenada_y),
+                            cobertura=round(cobertura, 2),
+                        )
+                    )
 
-def desenhar_grade(imagem: np.ndarray, grade: Grade) -> np.ndarray:
-    resultado = imagem.copy()
-    altura, largura = resultado.shape[:2]
-    for x in grade.posicoes_x:
-        cv2.line(resultado, (x, 0), (x, altura), COR_VERTICAL, 2)
-    for y in grade.posicoes_y:
-        cv2.line(resultado, (0, y), (largura, y), COR_HORIZONTAL, 2)
-    for trecho in grade.trechos_ausentes:
-        cv2.line(resultado, trecho.inicio, trecho.fim, COR_AUSENTE, 8)
-    return resultado
+    def _encontrar_raiz_celula(
+        self,
+        mapa_raizes: dict[tuple[int, int], tuple[int, int]],
+        celula: tuple[int, int],
+    ) -> tuple[int, int]:
+        celula_atual = celula
+        while mapa_raizes[celula_atual] != celula_atual:
+            avo = mapa_raizes[mapa_raizes[celula_atual]]
+            mapa_raizes[celula_atual] = avo
+            celula_atual = avo
+        return celula_atual
+
+    def _unir_compartimentos(self, grade: Grade) -> None:
+        mapa_raizes: dict[tuple[int, int], tuple[int, int]] = {}
+        for linha in range(grade.linhas):
+            for coluna in range(grade.colunas):
+                coordenada_celula = (linha, coluna)
+                mapa_raizes[coordenada_celula] = coordenada_celula
+
+        for trecho in grade.trechos_ausentes:
+            celula_origem = (trecho.linha, trecho.coluna)
+            if trecho.orientacao == "vertical":
+                celula_vizinha = (trecho.linha, trecho.coluna + 1)
+            else:
+                celula_vizinha = (trecho.linha + 1, trecho.coluna)
+
+            raiz_origem = self._encontrar_raiz_celula(mapa_raizes, celula_origem)
+            raiz_vizinha = self._encontrar_raiz_celula(mapa_raizes, celula_vizinha)
+            mapa_raizes[raiz_origem] = raiz_vizinha
+
+        grupos: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        for celula in mapa_raizes:
+            raiz = self._encontrar_raiz_celula(mapa_raizes, celula)
+            grupos.setdefault(raiz, []).append(celula)
+
+        grade.compartimentos = sorted(grupos.values())
